@@ -1,0 +1,9 @@
+/bin/fetchly
+/fetchly
+*.part
+.fetchly-*.part
+coverage.out
+*.test
+.DS_Store
+*.swp
+*~
