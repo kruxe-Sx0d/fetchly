@@ -1,6 +1,7 @@
 package downloader
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -10,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -119,6 +121,44 @@ func TestRedirects(t *testing.T) {
 			t.Fatalf("requests = %d, want 11", requests)
 		}
 	})
+	t.Run("allows exactly ten redirects", func(t *testing.T) {
+		requests := 0
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			requests++
+			if r.URL.Path == "/11" {
+				fmt.Fprint(w, "ten redirects")
+				return
+			}
+			http.Redirect(w, r, fmt.Sprintf("/%d", requests+1), http.StatusFound)
+		}))
+		defer server.Close()
+		dir := t.TempDir()
+		path, err := download(context.Background(), Options{URL: server.URL + "/1", OutputDir: dir}, newHTTPClient())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if requests != 11 {
+			t.Fatalf("requests = %d, want 11", requests)
+		}
+		assertContents(t, path, "ten redirects")
+	})
+	t.Run("rejects unsupported redirect scheme", func(t *testing.T) {
+		requests := 0
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			requests++
+			http.Redirect(w, r, "file:///etc/passwd", http.StatusFound)
+		}))
+		defer server.Close()
+		dir := t.TempDir()
+		_, err := download(context.Background(), Options{URL: server.URL + "/redirect", OutputDir: dir}, newHTTPClient())
+		if err == nil || !strings.Contains(err.Error(), "unsupported protocol") {
+			t.Fatalf("error = %v", err)
+		}
+		if requests != 1 {
+			t.Fatalf("requests = %d, want 1", requests)
+		}
+		assertNoPartFiles(t, dir)
+	})
 }
 
 func TestEmptyFile(t *testing.T) {
@@ -203,6 +243,299 @@ func TestIncompleteDownloads(t *testing.T) {
 	})
 }
 
+func TestTemporaryPathSubstitutionCannotChangePublishedFile(t *testing.T) {
+	dir := t.TempDir()
+	victim := filepath.Join(t.TempDir(), "victim")
+	if err := os.WriteFile(victim, []byte("unchanged"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ready := make(chan struct{})
+	var once sync.Once
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Length", "7")
+		w.WriteHeader(http.StatusOK)
+		w.(http.Flusher).Flush()
+		<-ready
+		parts, err := filepath.Glob(filepath.Join(dir, ".fetchly-*.part"))
+		if err != nil || len(parts) != 1 {
+			t.Errorf("temporary entries = %v, error = %v", parts, err)
+			return
+		}
+		if err := os.Remove(parts[0]); err != nil {
+			t.Error(err)
+			return
+		}
+		if err := os.Symlink(victim, parts[0]); err != nil {
+			t.Error(err)
+			return
+		}
+		fmt.Fprint(w, "payload")
+	}))
+	defer server.Close()
+
+	path, err := Download(context.Background(), Options{
+		URL: server.URL + "/file", OutputDir: dir, OutputFilename: "published.bin",
+		Progress: func(progress Progress) {
+			if !progress.Complete {
+				once.Do(func() { close(ready) })
+			}
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Lstat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !info.Mode().IsRegular() {
+		t.Fatalf("published file is not regular: %s", info.Mode())
+	}
+	assertContents(t, path, "payload")
+	info, err = os.Stat(victim)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode().Perm() != 0o600 {
+		t.Fatalf("victim permissions changed to %04o", info.Mode().Perm())
+	}
+	assertNoPartFiles(t, dir)
+}
+
+func TestOpenTempDirectoryRejectsSymlink(t *testing.T) {
+	target := t.TempDir()
+	link := filepath.Join(t.TempDir(), "temporary")
+	if err := os.Symlink(target, link); err != nil {
+		t.Fatal(err)
+	}
+	handle, err := openTempDirectory(link)
+	if handle != nil {
+		_ = handle.Close()
+	}
+	if err == nil {
+		t.Fatal("temporary directory symlink was followed")
+	}
+}
+
+func TestOpenTempDirectoryRejectsNonPrivateMode(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.Chmod(dir, 0o710); err != nil {
+		t.Fatal(err)
+	}
+	handle, err := openTempDirectory(dir)
+	if handle != nil {
+		_ = handle.Close()
+	}
+	if err == nil {
+		t.Fatal("non-private temporary directory was accepted")
+	}
+}
+
+func TestRemoveTempDirectoryDoesNotFollowPivotSymlink(t *testing.T) {
+	outputDir := t.TempDir()
+	victimDir := t.TempDir()
+	victim := filepath.Join(victimDir, "important")
+	if err := os.WriteFile(victim, []byte("unchanged"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	pivot := filepath.Join(outputDir, "pivot")
+	if err := os.Symlink(victimDir, pivot); err != nil {
+		t.Fatal(err)
+	}
+	outputHandle, err := os.Open(outputDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer outputHandle.Close()
+	if err := removeTempDirectoryAt(outputHandle, filepath.Join(pivot, "important")); err != nil {
+		t.Fatal(err)
+	}
+	assertContents(t, victim, "unchanged")
+}
+
+func TestTemporaryDirectoryRenameCannotChangePublishedFile(t *testing.T) {
+	dir := t.TempDir()
+	victim := filepath.Join(t.TempDir(), "victim")
+	if err := os.WriteFile(victim, []byte("unchanged"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ready := make(chan struct{})
+	var once sync.Once
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Length", "7")
+		w.WriteHeader(http.StatusOK)
+		w.(http.Flusher).Flush()
+		<-ready
+		privateDirs, err := filepath.Glob(filepath.Join(dir, ".fetchly-tmp-*"))
+		if err != nil || len(privateDirs) != 1 {
+			t.Errorf("private directories = %v, error = %v", privateDirs, err)
+			return
+		}
+		parts, err := filepath.Glob(filepath.Join(privateDirs[0], ".fetchly-*.part"))
+		if err != nil || len(parts) != 1 {
+			t.Errorf("private temporary entries = %v, error = %v", parts, err)
+			return
+		}
+		if err := os.Rename(privateDirs[0], filepath.Join(dir, "renamed")); err != nil {
+			t.Error(err)
+			return
+		}
+		if err := os.Mkdir(privateDirs[0], 0o700); err != nil {
+			t.Error(err)
+			return
+		}
+		if err := os.Symlink(victim, parts[0]); err != nil {
+			t.Error(err)
+			return
+		}
+		visibleParts, err := filepath.Glob(filepath.Join(dir, ".fetchly-*.part"))
+		if err != nil || len(visibleParts) != 1 {
+			t.Errorf("visible temporary entries = %v, error = %v", visibleParts, err)
+			return
+		}
+		if err := os.Remove(visibleParts[0]); err != nil {
+			t.Error(err)
+			return
+		}
+		if err := os.Symlink(victim, visibleParts[0]); err != nil {
+			t.Error(err)
+			return
+		}
+		fmt.Fprint(w, "payload")
+	}))
+	defer server.Close()
+
+	path, err := Download(context.Background(), Options{
+		URL: server.URL + "/file", OutputDir: dir, OutputFilename: "published.bin",
+		Progress: func(progress Progress) {
+			if !progress.Complete && !progress.Failed {
+				once.Do(func() { close(ready) })
+			}
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Lstat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !info.Mode().IsRegular() {
+		t.Fatalf("published file is not regular: %v", info.Mode())
+	}
+	assertContents(t, path, "payload")
+	assertContents(t, victim, "unchanged")
+	info, err = os.Stat(victim)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode().Perm() != 0o600 {
+		t.Fatalf("victim permissions = %o, want 600", info.Mode().Perm())
+	}
+	assertNoPartFiles(t, dir)
+	if _, err := os.Stat(filepath.Join(dir, "renamed")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("renamed private temporary directory remains: %v", err)
+	}
+}
+
+func TestFailedDownloadTerminatesTerminalProgress(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Length", "20")
+		fmt.Fprint(w, "short")
+	}))
+	defer server.Close()
+	var output bytes.Buffer
+	handler := ProgressHandler(&output, true)
+	var events []Progress
+	dir := t.TempDir()
+	_, err := Download(context.Background(), Options{
+		URL: server.URL + "/file", OutputDir: dir,
+		Progress: func(progress Progress) {
+			events = append(events, progress)
+			handler(progress)
+		},
+	})
+	if err == nil {
+		t.Fatal("incomplete download succeeded")
+	}
+	if len(events) == 0 || !events[len(events)-1].Failed {
+		t.Fatalf("progress events = %+v", events)
+	}
+	if !strings.HasSuffix(output.String(), "\r\x1b[K\n") || strings.Contains(output.String(), "Downloaded:") {
+		t.Fatalf("failure output = %q", output.String())
+	}
+	assertNoPartFiles(t, dir)
+}
+
+func TestOutputDirectoryRenameCannotRedirectPublication(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "downloads")
+	if err := os.Mkdir(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	moved := dir + "-moved"
+	ready := make(chan struct{})
+	var once sync.Once
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Length", "7")
+		w.WriteHeader(http.StatusOK)
+		w.(http.Flusher).Flush()
+		<-ready
+		if err := os.Rename(dir, moved); err != nil {
+			t.Error(err)
+			return
+		}
+		if err := os.Mkdir(dir, 0o755); err != nil {
+			t.Error(err)
+			return
+		}
+		fmt.Fprint(w, "payload")
+	}))
+	defer server.Close()
+
+	_, err := Download(context.Background(), Options{
+		URL: server.URL + "/file", OutputDir: dir, OutputFilename: "published.bin",
+		Progress: func(progress Progress) {
+			if !progress.Complete && !progress.Failed {
+				once.Do(func() { close(ready) })
+			}
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertContents(t, filepath.Join(moved, "published.bin"), "payload")
+	if _, err := os.Stat(filepath.Join(dir, "published.bin")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("publication was redirected to replacement directory: %v", err)
+	}
+}
+
+func TestPublishErrorClassification(t *testing.T) {
+	tests := []struct {
+		name    string
+		linkErr error
+		want    string
+		notWant string
+	}{
+		{"existing destination", os.ErrExist, "already exists", ""},
+		{"unsupported hard links", syscall.EOPNOTSUPP, "does not support hard links", ""},
+		{"permission failure", syscall.EPERM, "operation not permitted", "existing file"},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			err := publishFile("temp", "final", "final", func(string, string) error { return test.linkErr }, func(string) error {
+				t.Fatal("temporary file removed after link failure")
+				return nil
+			}, nil)
+			if err == nil || !strings.Contains(err.Error(), test.want) {
+				t.Fatalf("error = %v, want %q", err, test.want)
+			}
+			if test.notWant != "" && strings.Contains(err.Error(), test.notWant) {
+				t.Fatalf("misleading error = %v", err)
+			}
+		})
+	}
+}
+
 func TestCustomFilenameAndDirectory(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		fmt.Fprint(w, "custom")
@@ -245,7 +578,7 @@ func TestExistingDestinationIsPreserved(t *testing.T) {
 		t.Fatal(err)
 	}
 	_, err := Download(context.Background(), Options{URL: server.URL + "/file", OutputDir: dir, OutputFilename: "existing.bin"})
-	if err == nil || !strings.Contains(err.Error(), "without overwriting") {
+	if err == nil || !strings.Contains(err.Error(), "already exists") {
 		t.Fatalf("error = %v", err)
 	}
 	assertContents(t, path, "original")
@@ -366,7 +699,7 @@ func TestPublishCleanupFailureIsWarning(t *testing.T) {
 		t.Fatal(err)
 	}
 	var warning string
-	err := publishFile(tempPath, finalPath, os.Link, func(string) error { return syscall.EPERM }, func(message string) {
+	err := publishFile(tempPath, finalPath, finalPath, os.Link, func(string) error { return syscall.EPERM }, func(message string) {
 		warning = message
 	})
 	if err != nil {

@@ -21,7 +21,7 @@ Fetchly is an early-stage, Go-based command-line download manager for Linux. It 
 
 ## Requirements
 
-- Linux
+- Linux with procfs mounted at `/proc`
 - Go 1.22 or newer to build from source
 - A destination filesystem that supports hard links
 
@@ -94,7 +94,9 @@ When the server does not provide a usable Content-Length, Fetchly shows download
 ## File behavior
 
 - Existing destination files are never overwritten or renamed automatically.
-- Downloads are written to a unique `.fetchly-*.part` file inside the destination directory.
+- The output directory is opened once; temporary-file creation and publication use that directory descriptor rather than resolving the destination again.
+- Downloads are written into a private `0700` `.fetchly-tmp-*` directory, opened without following symlinks and verified as process-owned, with a visible `.fetchly-*.part` hard-link entry in the destination.
+- The private directory descriptor anchors permission changes and publication, so replacing or renaming temporary paths cannot redirect them.
 - The temporary file is removed after failure or interruption.
 - A successful download is checked for truncation, closed, and set to exact permissions `0644` before publication. `Chmod` sets these bits directly; the process umask is not applied to them.
 - Publication uses `os.Link`, which fails if the destination already exists, including a file created by another process during the download.

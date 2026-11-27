@@ -54,6 +54,16 @@ func (r *progressReader) finish() {
 	r.report(r.snapshot(time.Now(), true))
 }
 
+func (r *progressReader) fail() {
+	r.report(Progress{
+		Filename:   r.filename,
+		Downloaded: r.written,
+		Total:      r.total,
+		Elapsed:    time.Since(r.started),
+		Failed:     true,
+	})
+}
+
 func (r *progressReader) snapshot(now time.Time, complete bool) Progress {
 	return Progress{
 		Filename:   r.filename,
@@ -67,6 +77,12 @@ func (r *progressReader) snapshot(now time.Time, complete bool) Progress {
 func ProgressHandler(w io.Writer, interactive bool) func(Progress) {
 	started := false
 	return func(progress Progress) {
+		if progress.Failed {
+			if interactive && started {
+				fmt.Fprint(w, "\r\x1b[K\n")
+			}
+			return
+		}
 		if progress.Complete {
 			if interactive {
 				fmt.Fprintf(w, "\r\x1b[KDownloaded: %s (%s)\n", progress.Filename, formatBytes(progress.Downloaded))

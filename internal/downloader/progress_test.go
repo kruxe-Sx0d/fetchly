@@ -59,6 +59,28 @@ func TestTerminalProgress(t *testing.T) {
 	}
 }
 
+func TestTerminalProgressFailureTerminatesLiveLine(t *testing.T) {
+	var output bytes.Buffer
+	handler := ProgressHandler(&output, true)
+	handler(Progress{Filename: "file", Downloaded: 1, Total: 2, Elapsed: time.Second})
+	handler(Progress{Filename: "file", Downloaded: 1, Total: 2, Elapsed: 2 * time.Second, Failed: true})
+	if !strings.HasSuffix(output.String(), "\r\x1b[K\n") {
+		t.Fatalf("failed progress line was not terminated: %q", output.String())
+	}
+	if strings.Contains(output.String(), "Downloaded:") {
+		t.Fatalf("failure printed a success summary: %q", output.String())
+	}
+}
+
+func TestNonTerminalProgressFailureIsSilent(t *testing.T) {
+	var output bytes.Buffer
+	handler := ProgressHandler(&output, false)
+	handler(Progress{Filename: "file", Failed: true})
+	if output.Len() != 0 {
+		t.Fatalf("non-terminal failure output = %q", output.String())
+	}
+}
+
 func TestReadableUnits(t *testing.T) {
 	for _, test := range []struct {
 		bytes int64

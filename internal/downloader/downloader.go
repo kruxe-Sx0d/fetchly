@@ -8,9 +8,12 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
+	"unsafe"
 )
 
 var (
@@ -32,6 +35,7 @@ type Progress struct {
 	Total      int64
 	Elapsed    time.Duration
 	Complete   bool
+	Failed     bool
 }
 
 func Download(ctx context.Context, opts Options) (string, error) {
@@ -56,13 +60,19 @@ func download(ctx context.Context, opts Options, client *http.Client) (string, e
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return "", fmt.Errorf("cannot create output directory %q: %w", dir, err)
 	}
-	info, err := os.Stat(dir)
+	outputDirHandle, err := os.Open(dir)
+	if err != nil {
+		return "", fmt.Errorf("cannot open output directory %q: %w", dir, err)
+	}
+	defer outputDirHandle.Close()
+	info, err := outputDirHandle.Stat()
 	if err != nil {
 		return "", fmt.Errorf("cannot access output directory %q: %w", dir, err)
 	}
 	if !info.IsDir() {
 		return "", fmt.Errorf("output path %q is not a directory", dir)
 	}
+	outputDirPath := filepath.Join("/proc/self/fd", strconv.Itoa(int(outputDirHandle.Fd())))
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, parsed.String(), nil)
 	if err != nil {
@@ -97,11 +107,38 @@ func download(ctx context.Context, opts Options, client *http.Client) (string, e
 		filename = filenameFromResponse(resp.Header.Get("Content-Disposition"), filenameURL)
 	}
 	finalPath := joinPath(dir, filename)
-	temp, err := os.CreateTemp(dir, ".fetchly-*.part")
+	finalLinkPath := filepath.Join(outputDirPath, filename)
+	tempDir, err := os.MkdirTemp(outputDirPath, ".fetchly-tmp-")
 	if err != nil {
+		return "", fmt.Errorf("cannot create temporary directory in %q: %w", dir, err)
+	}
+	tempDirPath := filepath.Join(dir, filepath.Base(tempDir))
+	tempDirHandle, err := openTempDirectory(tempDir)
+	if err != nil {
+		return "", fmt.Errorf("cannot open temporary directory securely: %w", err)
+	}
+	defer tempDirHandle.Close()
+
+	privateDirPath := filepath.Join("/proc/self/fd", strconv.Itoa(int(tempDirHandle.Fd())))
+	temp, err := os.CreateTemp(privateDirPath, ".fetchly-*.part")
+	if err != nil {
+		_ = removeTempDirectory(tempDirHandle, outputDirHandle)
+		_ = tempDirHandle.Close()
 		return "", fmt.Errorf("cannot create temporary file in %q: %w", dir, err)
 	}
-	tempPath := temp.Name()
+	tempName := filepath.Base(temp.Name())
+	tempPath := filepath.Join(tempDirPath, tempName)
+	// The descriptor keeps the source anchored if the temporary directory is renamed.
+	safeTempPath := temp.Name()
+	visiblePath := filepath.Join(dir, tempName)
+	visibleLinkPath := filepath.Join(outputDirPath, tempName)
+	if err := os.Link(safeTempPath, visibleLinkPath); err != nil {
+		_ = temp.Close()
+		_ = os.Remove(safeTempPath)
+		_ = removeTempDirectory(tempDirHandle, outputDirHandle)
+		_ = tempDirHandle.Close()
+		return "", fmt.Errorf("cannot create temporary file in %q: %w", dir, err)
+	}
 	closed := false
 	published := false
 	defer func() {
@@ -109,15 +146,23 @@ func download(ctx context.Context, opts Options, client *http.Client) (string, e
 			_ = temp.Close()
 		}
 		if !published {
-			_ = os.Remove(tempPath)
+			_ = os.Remove(safeTempPath)
+			_ = os.Remove(visibleLinkPath)
+			_ = removeTempDirectory(tempDirHandle, outputDirHandle)
 		}
 	}()
 
 	total := resp.ContentLength
+	completed := false
 	var progress *progressReader
 	if opts.Progress != nil {
 		progress = newProgressReader(resp.Body, ctx, filename, total, opts.Progress)
 		progress.report(progress.snapshot(time.Now(), false))
+		defer func() {
+			if !completed {
+				progress.fail()
+			}
+		}()
 	}
 
 	var written int64
@@ -141,17 +186,112 @@ func download(ctx context.Context, opts Options, client *http.Client) (string, e
 	if err != nil {
 		return "", fmt.Errorf("cannot close temporary file: %w", err)
 	}
-	if err := os.Chmod(tempPath, 0o644); err != nil {
+	if err := os.Chmod(safeTempPath, 0o644); err != nil {
 		return "", fmt.Errorf("cannot set downloaded file permissions: %w", err)
 	}
-	if err := publishFile(tempPath, finalPath, os.Link, os.Remove, opts.Warning); err != nil {
+	warn := func(message string) {
+		if opts.Warning != nil {
+			opts.Warning(message)
+		}
+	}
+	publishWarning := func(message string) {
+		warn(strings.Replace(message, safeTempPath, tempPath, 1))
+	}
+	if err := publishFile(safeTempPath, finalPath, finalLinkPath, os.Link, os.Remove, publishWarning); err != nil {
 		return "", err
 	}
 	published = true
+	if err := os.Remove(visibleLinkPath); err != nil {
+		warn(fmt.Sprintf("download published, but temporary file could not be removed: %s", visiblePath))
+	}
+	if err := removeTempDirectory(tempDirHandle, outputDirHandle); err != nil && !errors.Is(err, syscall.ENOTEMPTY) {
+		warn(fmt.Sprintf("download published, but temporary directory could not be removed: %s", tempDirPath))
+	}
 	if opts.Progress != nil {
+		completed = true
 		progress.finish()
 	}
 	return finalPath, nil
+}
+
+func openTempDirectory(path string) (*os.File, error) {
+	flags := syscall.O_RDONLY | syscall.O_DIRECTORY | syscall.O_NOFOLLOW | syscall.O_CLOEXEC
+	fd, err := syscall.Open(path, flags, 0)
+	if err != nil {
+		return nil, err
+	}
+	handle := os.NewFile(uintptr(fd), path)
+	info, err := handle.Stat()
+	if err != nil {
+		_ = handle.Close()
+		return nil, err
+	}
+	stat, ok := info.Sys().(*syscall.Stat_t)
+	if !info.IsDir() || !ok || stat.Uid != uint32(os.Geteuid()) || info.Mode().Perm()&0o077 != 0 {
+		_ = handle.Close()
+		return nil, errors.New("temporary directory is not a private process-owned directory")
+	}
+	if err := handle.Chmod(0o700); err != nil {
+		_ = handle.Close()
+		return nil, err
+	}
+	return handle, nil
+}
+
+func removeTempDirectory(handle, outputHandle *os.File) error {
+	fdPath := filepath.Join("/proc/self/fd", strconv.Itoa(int(handle.Fd())))
+	currentPath, err := os.Readlink(fdPath)
+	if err != nil {
+		return err
+	}
+	return removeTempDirectoryAt(outputHandle, currentPath)
+}
+
+const atRemoveDir = 0x200 // Linux AT_REMOVEDIR; syscall does not export this flag.
+
+func removeTempDirectoryAt(outputHandle *os.File, currentPath string) error {
+	if strings.HasSuffix(currentPath, " (deleted)") {
+		return nil
+	}
+	parentPath := filepath.Dir(currentPath)
+	flags := syscall.O_RDONLY | syscall.O_DIRECTORY | syscall.O_NOFOLLOW | syscall.O_CLOEXEC
+	parentFD, err := syscall.Open(parentPath, flags, 0)
+	if err != nil {
+		if errors.Is(err, syscall.ENOTDIR) || errors.Is(err, syscall.ELOOP) {
+			return nil
+		}
+		return err
+	}
+	parent := os.NewFile(uintptr(parentFD), parentPath)
+	defer parent.Close()
+	parentInfo, err := parent.Stat()
+	if err != nil {
+		return err
+	}
+	outputInfo, err := outputHandle.Stat()
+	if err != nil {
+		return err
+	}
+	if !os.SameFile(parentInfo, outputInfo) {
+		return nil
+	}
+	name, err := syscall.BytePtrFromString(filepath.Base(currentPath))
+	if err != nil {
+		return err
+	}
+	_, _, errno := syscall.Syscall6(
+		syscall.SYS_UNLINKAT,
+		uintptr(parentFD),
+		uintptr(unsafe.Pointer(name)),
+		uintptr(atRemoveDir),
+		0,
+		0,
+		0,
+	)
+	if errno != 0 {
+		return errno
+	}
+	return nil
 }
 
 func copyError(ctx context.Context, err error, written, total int64) error {
@@ -167,12 +307,15 @@ func copyError(ctx context.Context, err error, written, total int64) error {
 	return fmt.Errorf("failed to read download: %w", err)
 }
 
-func publishFile(tempPath, finalPath string, link func(string, string) error, remove func(string) error, warning func(string)) error {
-	if err := link(tempPath, finalPath); err != nil {
+func publishFile(tempPath, finalPath, targetPath string, link func(string, string) error, remove func(string) error, warning func(string)) error {
+	if err := link(tempPath, targetPath); err != nil {
+		if errors.Is(err, os.ErrExist) {
+			return fmt.Errorf("cannot publish %q: destination already exists", finalPath)
+		}
 		if errors.Is(err, syscall.EXDEV) || errors.Is(err, syscall.EOPNOTSUPP) || errors.Is(err, syscall.ENOSYS) {
 			return fmt.Errorf("cannot publish %q: destination filesystem does not support hard links", finalPath)
 		}
-		return fmt.Errorf("cannot publish %q without overwriting an existing file: %w", finalPath, err)
+		return fmt.Errorf("cannot publish %q: %w", finalPath, err)
 	}
 	if err := remove(tempPath); err != nil && warning != nil {
 		warning(fmt.Sprintf("download published, but temporary file could not be removed: %s", tempPath))

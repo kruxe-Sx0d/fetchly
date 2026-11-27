@@ -70,8 +70,33 @@ func TestCLIHTTPFailureExitCode(t *testing.T) {
 	}))
 	defer server.Close()
 	var stdout, stderr bytes.Buffer
-	if code := run([]string{server.URL + "/missing"}, &stdout, &stderr); code != 1 {
+	code := run([]string{server.URL + "/missing"}, &stdout, &stderr)
+	if code != 1 {
 		t.Fatalf("exit code = %d, stderr = %q", code, stderr.String())
+	}
+	if !strings.Contains(stderr.String(), "404") {
+		t.Fatalf("HTTP failure was silent: %q", stderr.String())
+	}
+}
+
+func TestCLIExistingFileErrorNamesPath(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, "replacement")
+	}))
+	defer server.Close()
+	dir := t.TempDir()
+	path := filepath.Join(dir, "existing.bin")
+	if err := os.WriteFile(path, []byte("original"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var stdout, stderr bytes.Buffer
+	code := run([]string{"-d", dir, "-o", "existing.bin", server.URL + "/file"}, &stdout, &stderr)
+	if code != 1 || !strings.Contains(stderr.String(), path) {
+		t.Fatalf("code = %d, stderr = %q", code, stderr.String())
+	}
+	contents, err := os.ReadFile(path)
+	if err != nil || string(contents) != "original" {
+		t.Fatalf("existing file changed: %q, %v", contents, err)
 	}
 }
 
@@ -132,7 +157,9 @@ func TestSignalCancellationExitCodeAndCleanup(t *testing.T) {
 			}))
 			defer server.Close()
 			dir := t.TempDir()
-			cmd := exec.Command(os.Args[0], "-test.run=^TestFetchlySignalHelper$", "--", "-d", dir, server.URL+"/slow")
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestFetchlySignalHelper$", "--", "-d", dir, server.URL+"/slow")
 			cmd.Env = append(os.Environ(), "FETCHLY_SIGNAL_HELPER=1")
 			if err := cmd.Start(); err != nil {
 				t.Fatal(err)
@@ -147,6 +174,9 @@ func TestSignalCancellationExitCodeAndCleanup(t *testing.T) {
 				t.Fatal(err)
 			}
 			err := cmd.Wait()
+			if ctx.Err() != nil {
+				t.Fatalf("process did not exit after signal: %v", ctx.Err())
+			}
 			var exitErr *exec.ExitError
 			if !errors.As(err, &exitErr) || exitErr.ExitCode() != 130 {
 				t.Fatalf("process error = %v, want 130", err)

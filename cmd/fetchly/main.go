@@ -92,7 +92,15 @@ func run(args []string, stdout, stderr io.Writer) int {
 	}
 
 	_, err := downloader.Download(ctx, opts)
-	return downloadExitCode(ctx, err)
+	code := downloadExitCode(ctx, err)
+	if err != nil {
+		if code == 130 {
+			fmt.Fprintln(stderr, "fetchly: interrupted")
+		} else {
+			fmt.Fprintf(stderr, "fetchly: %v\n", err)
+		}
+	}
+	return code
 }
 
 func downloadExitCode(ctx context.Context, err error) int {
